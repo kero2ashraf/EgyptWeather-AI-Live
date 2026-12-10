@@ -1,0 +1,42 @@
+test_background_pool_bounded (test_app.Tests.test_background_pool_bounded) ... ok
+test_clock_script (test_app.Tests.test_clock_script) ... ok
+test_empty_retry (test_app.Tests.test_empty_retry) ... ok
+test_hourly_sync (test_app.Tests.test_hourly_sync) ... ok
+test_job_failure_returns_trace (test_app.Tests.test_job_failure_returns_trace) ... ok
+test_ml (test_app.Tests.test_ml) ... ok
+test_paid_model_filtered (test_app.Tests.test_paid_model_filtered) ... ok
+test_quota (test_app.Tests.test_quota) ... ok
+test_quota_blocks_network (test_app.Tests.test_quota_blocks_network) ... ok
+test_snapshot_roundtrip_and_rollover (test_app.Tests.test_snapshot_roundtrip_and_rollover) ... ok
+test_unexpected_model (test_app.Tests.test_unexpected_model) ... ok
+test_valid_time_staleness (test_app.Tests.test_valid_time_staleness) ... ok
+test_worker_retains_last_good_snapshot (test_app.Tests.test_worker_retains_last_good_snapshot) ... Weather refresh failed for Cairo (RuntimeError)
+ok
+test_adaptive_revision (test_rag.RAGTests.test_adaptive_revision) ... ok
+test_expired_budget_no_network (test_rag.RAGTests.test_expired_budget_no_network) ... ok
+test_missing_citations_rejected (test_rag.RAGTests.test_missing_citations_rejected) ... ok
+test_normal_three_calls (test_rag.RAGTests.test_normal_three_calls) ... ok
+test_planner_failure_not_approved (test_rag.RAGTests.test_planner_failure_not_approved) ... ok
+test_provider_limit_fallback (test_rag.RAGTests.test_provider_limit_fallback) ... ok
+test_zero_score_excluded (test_rag.RAGTests.test_zero_score_excluded) ... ok
+test_compare_keeps_both (test_release.ReleaseTests.test_compare_keeps_both) ... ok
+test_draft_available_before_critic (test_release.ReleaseTests.test_draft_available_before_critic) ... ok
+test_failed_critic_does_not_approve_draft (test_release.ReleaseTests.test_failed_critic_does_not_approve_draft) ... ok
+test_focused_tomorrow (test_release.ReleaseTests.test_focused_tomorrow) ... ok
+test_live_gate_missing_key (test_release.ReleaseTests.test_live_gate_missing_key) ... ok
+test_model_priority (test_release.ReleaseTests.test_model_priority) ... ok
+test_allowlist (test_providers.Providers.test_allowlist) ... ok
+test_discovery_failure (test_providers.Providers.test_discovery_failure) ... OpenRouter discovery unavailable
+ok
+test_full_pipeline_cross_provider (test_providers.Providers.test_full_pipeline_cross_provider) ... ok
+test_groq_failure_gemini_fallback (test_providers.Providers.test_groq_failure_gemini_fallback) ... ok
+test_independent_quota (test_providers.Providers.test_independent_quota) ... ok
+test_local_openrouter_limit_fallback (test_providers.Providers.test_local_openrouter_limit_fallback) ... ok
+test_openrouter_daily_limit_does_not_block_groq (test_providers.Providers.test_openrouter_daily_limit_does_not_block_groq) ... ok
+test_redaction (test_providers.Providers.test_redaction) ... ok
+
+----------------------------------------------------------------------
+Ran 34 tests in 0.244s
+
+OK
+FAIL: No provider API keys configured

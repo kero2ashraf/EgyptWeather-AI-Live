@@ -1,0 +1,31 @@
+x-common: &common
+  image: egyptweather:release
+  build: .
+  env_file: .env
+  environment:
+    WEATHER_PUBLIC_MODE: '1'
+    WEATHER_SHARED_WORKER: '1'
+    WEATHER_DATA_DIR: /app/runtime
+  volumes:
+    - weather_runtime:/app/runtime
+  restart: unless-stopped
+  init: true
+services:
+  collector:
+    <<: *common
+    command: ['python', 'app.py', '--weather-worker']
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import pathlib,time; import os; files=list(pathlib.Path("/app/runtime/snapshots").glob("*.json")); assert len(files)==27 and all(time.time()-p.stat().st_mtime<max(900,int(os.getenv("WEATHER_POLL_SECONDS","900"))*3) for p in files)']
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 5
+  weather:
+    <<: *common
+    depends_on:
+      collector:
+        condition: service_started
+    ports:
+      - '127.0.0.1:8502:8501'
+volumes:
+  weather_runtime:
