@@ -1,0 +1,22 @@
+test_duplicate (test_decision.DecisionTests.test_duplicate) ... ok
+test_future_only (test_decision.DecisionTests.test_future_only) ... ok
+test_incomplete (test_decision.DecisionTests.test_incomplete) ... ok
+test_invalid_limits (test_decision.DecisionTests.test_invalid_limits) ... ok
+test_midnight (test_decision.DecisionTests.test_midnight) ... ok
+test_missing_column (test_decision.DecisionTests.test_missing_column) ... ok
+test_missing_hour (test_decision.DecisionTests.test_missing_hour) ... ok
+test_nan (test_decision.DecisionTests.test_nan) ... ok
+test_no_hours (test_decision.DecisionTests.test_no_hours) ... ok
+test_nonoverlap (test_decision.DecisionTests.test_nonoverlap) ... ok
+test_preferred_lower_rain (test_decision.DecisionTests.test_preferred_lower_rain) ... ok
+test_rain (test_decision.DecisionTests.test_rain) ... ok
+test_rain_probability (test_decision.DecisionTests.test_rain_probability) ... ok
+test_stale (test_decision.DecisionTests.test_stale) ... ok
+test_storm (test_decision.DecisionTests.test_storm) ... ok
+test_temp (test_decision.DecisionTests.test_temp) ... ok
+test_wind (test_decision.DecisionTests.test_wind) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.108s
+
+OK
