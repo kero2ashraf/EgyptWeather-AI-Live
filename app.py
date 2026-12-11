@@ -345,7 +345,7 @@ class AgentClient:
                         if r.status_code==400 and budget==2048: continue
                         break
                     obj=r.json(); usage=obj.get('usage') or {}; choices=obj.get('choices') or []
-                    detail.update(tokens=usage.get('total_tokens'),reasoning_tokens=(usage.get('completion_tokens_details') or {}).get('reasoning_tokens'),actual_model=obj.get('model',mid),cost=usage.get('cost'))
+                    detail.update(input_tokens=usage.get('prompt_tokens'),output_tokens=usage.get('completion_tokens'),tokens=usage.get('total_tokens'),reasoning_tokens=(usage.get('completion_tokens_details') or {}).get('reasoning_tokens'),actual_model=obj.get('model',mid),cost=usage.get('cost'))
                     if (provider=='openrouter' and str(obj.get('model',mid)).removesuffix(':free')!=mid.removesuffix(':free')) or float(usage.get('cost') or 0)>0:
                         self.blocked=True; detail.update(status='Unexpected model or charge',error='Stopped further calls'); break
                     if not choices:
@@ -895,14 +895,183 @@ def decision_panel(live,now,stale,city,fetched):
             st.download_button('Download planning evidence CSV',table.to_csv(index=False),f'decision-{day}.csv',key='decision_csv')
         if result['windows']:
             st.download_button('Download ranked windows CSV',pd.DataFrame(result['windows']).to_csv(index=False),f'windows-{day}.csv',key='decision_windows_csv')
-    st.info('Forecasts do not include site-specific gusts, road conditions, dust, heat stress, soil moisture or official warnings. Check official/local information before acting. Farm planning is not irrigation or pesticide advice; travel planning is not route safety advice; outdoor work is not occupational safety clearance.')
+    st.caption('Planning guidance only. Check local conditions and official alerts before acting. / توصيات للتخطيط فقط؛ راجع الظروف المحلية والتحذيرات الرسمية.')
+    with st.expander('Planning methodology & limitations / حدود التوصيات'):
+        st.write('Hourly model forecasts do not cover site-specific gusts, road conditions, dust, heat stress, soil moisture or official warnings. This is not irrigation, pesticide, route safety or occupational safety advice.')
+    if result['windows']:
+        audit=decision_audit(result)
+        st.caption(f"Constraint audit: {audit['windows']-audit['violations']}/{audit['windows']} windows pass internal checks (not real-world accuracy).")
+        try: record_decision_audit(city,result,fetched)
+        except (OSError,sqlite3.Error): pass
+        decision_feedback(city,result,fetched)
+
+
+# V10 monitoring: prospective forecasts only; never reconstruct a forecast from past data.
+def monitoring_db():
+    DATA_DIR.mkdir(parents=True,exist_ok=True)
+    db=sqlite3.connect(DATA_DIR/'monitoring_v10.sqlite3',timeout=5)
+    db.executescript('''CREATE TABLE IF NOT EXISTS forecasts(city TEXT, valid TEXT, horizon TEXT, issued TEXT, nwp REAL, ml REAL, blend REAL, training_years INTEGER NOT NULL, PRIMARY KEY(city,valid,horizon,training_years));
+    CREATE TABLE IF NOT EXISTS references_v10(city TEXT, valid TEXT, value REAL, source TEXT, recorded TEXT, PRIMARY KEY(city,valid,source));
+    CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, city TEXT, recorded TEXT, attempts INTEGER, successes INTEGER, total_tokens INTEGER, missing_usage INTEGER, wall_seconds REAL, api_seconds REAL, review TEXT, decision INTEGER);
+    CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY, city TEXT, recorded TEXT, rating INTEGER, decision INTEGER);
+    CREATE TABLE IF NOT EXISTS decision_audits(id TEXT PRIMARY KEY, city TEXT, recorded TEXT, windows INTEGER, violations INTEGER);''')
+    return db
+
+def finite_number(value):
+    try:
+        v=float(value)
+        return v if math.isfinite(v) else None
+    except (ValueError,TypeError,OverflowError): return None
+
+def archive_forecasts(city,forecasts,fetched,now,stale,years=1):
+    if stale: return 0
+    issued=pd.Timestamp(fetched)
+    if issued.tzinfo is None: return 0
+    # Archive at the actual time of capture, not the earlier API fetch time.
+    capture=pd.Timestamp(now)
+    if capture.tzinfo is None or issued>capture: return 0
+    rows=[]
+    for part in forecasts.values():
+        for r in part.to_dict('records'):
+            valid=pd.Timestamp(r['time']); valid=valid.tz_localize(TZ,ambiguous='NaT',nonexistent='NaT') if valid.tzinfo is None else valid.tz_convert(TZ)
+            if pd.isna(valid): continue
+            lead=(valid-capture).total_seconds()/3600
+            if not 1<=lead<=48: continue
+            bucket='1–6h' if lead<=6 else ('6–24h' if lead<=24 else '24–48h')
+            nwp=finite_number(r.get('temperature_2m'))
+            if nwp is None: continue
+            rows.append((city,valid.isoformat(),bucket,capture.isoformat(),nwp,finite_number(r.get('ML_temperature')),finite_number(r.get('Experimental_blend')),int(years)))
+    with closing(monitoring_db()) as db,db:
+        before=db.total_changes
+        db.executemany('INSERT OR IGNORE INTO forecasts VALUES (?,?,?,?,?,?,?,?)',rows)
+        return db.total_changes-before
+
+def record_model_reference(city,live,now,stale):
+    if stale: return 0
+    # Past hourly API estimates are a proxy, not station observations or independent verification.
+    cutoff=pd.Timestamp(now)-pd.Timedelta(hours=48)
+    rows=[]
+    for r in live[['time','temperature_2m']].to_dict('records'):
+        t=pd.Timestamp(r['time']); t=t.tz_localize(TZ,ambiguous='NaT',nonexistent='NaT') if t.tzinfo is None else t.tz_convert(TZ)
+        if pd.isna(t): continue
+        v=finite_number(r['temperature_2m'])
+        if t<=cutoff and v is not None: rows.append((city,t.isoformat(),v,'Open-Meteo past model estimate',pd.Timestamp(now).isoformat()))
+    with closing(monitoring_db()) as db,db:
+        before=db.total_changes
+        db.executemany('INSERT OR IGNORE INTO references_v10 VALUES (?,?,?,?,?)',rows)
+        return db.total_changes-before
+
+def forecast_monitor(city):
+    with closing(monitoring_db()) as db:
+        df=pd.read_sql_query('SELECT f.*,r.value AS reference FROM forecasts f LEFT JOIN references_v10 r ON f.city=r.city AND f.valid=r.valid AND r.source=? WHERE f.city=? ORDER BY f.valid,f.horizon',db,params=('Open-Meteo past model estimate',city))
+    out=[]
+    for (horizon,years),g in df.groupby(['horizon','training_years']):
+        # Compare all models on the same matched hours when available.
+        for name,cols in [('NWP only',['nwp']),('Paired models',['nwp','ml','blend'])]:
+            subset=g.dropna(subset=['reference']+cols)
+            for col in cols:
+                if subset.empty: continue
+                err=subset[col]-subset.reference
+                out.append({'lead time':horizon,'training years':years,'sample':name,'model':col,'hours':len(err),'MAE °C':float(err.abs().mean()),'RMSE °C':float(np.sqrt((err**2).mean())),'bias °C':float(err.mean())})
+    return df,pd.DataFrame(out)
+
+def trace_summary(trace):
+    calls=[r for r in trace if r.get('http') is not None or r.get('budget') is not None]
+    known=[finite_number(r.get('tokens')) for r in calls]
+    return {'attempts':len(calls),'http_successes':sum(r.get('http')==200 for r in calls),'usable_responses':sum(r.get('status')=='OK' for r in calls),'tokens':sum(v for v in known if v is not None),'missing_usage':sum(v is None for v in known),'api_seconds':sum(finite_number(r.get('seconds')) or 0 for r in calls),'internal':sum(not r.get('provider') for r in trace)}
+
+def trace_table(trace):
+    rows=[]
+    for r in trace:
+        internal=not r.get('provider') and r.get('budget') is None and r.get('status')=='OK'
+        row={'Stage':r.get('agent','Unknown'),'Provider':r.get('provider') or ('Internal' if internal else 'N/A'),'Model':r.get('actual_model') or r.get('model'),'Output budget':r.get('budget'),'HTTP':r.get('http'),'Input tokens':r.get('input_tokens'),'Output tokens':r.get('output_tokens'),'Reasoning tokens':r.get('reasoning_tokens'),'Total tokens':r.get('tokens'),'Reported cost':r.get('cost'),'API seconds':r.get('seconds'),'Finish':r.get('finish_reason'),'Status':r.get('status')}
+        rows.append({k:'N/A' if v is None else str(v) for k,v in row.items()})
+    return pd.DataFrame(rows)
+
+def record_run(job,trace,critique,report):
+    s=trace_summary(trace); verdict=parse_json(critique) or {}
+    review='approved' if report and isinstance(verdict,dict) and verdict.get('approved') is True else 'not approved / unavailable'
+    with closing(monitoring_db()) as db,db:
+        db.execute('INSERT OR IGNORE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?)',(job['run_id'],job['scope'][0],datetime.now(ZoneInfo(TZ)).isoformat(),s['attempts'],s['http_successes'],int(s['tokens']),s['missing_usage'],max(0,time.monotonic()-job['started']),s['api_seconds'],review,int(job.get('decision',False))))
+
+def render_trace(trace):
+    s=trace_summary(trace); cols=st.columns(4)
+    cols[0].metric('HTTP 200 / attempts',f"{s['http_successes']}/{s['attempts']}")
+    cols[1].metric('Usable LLM responses',s['usable_responses'])
+    cols[2].metric('Reported total tokens',f"{s['tokens']:,.0f}" if s['attempts']>s['missing_usage'] else "N/A")
+    cols[3].metric('Sum of API durations',f"{s['api_seconds']:.2f} s")
+    st.caption('Output budget is the requested generation limit, not the total token limit. Reasoning tokens may be included in output tokens; do not add them again. N/A means not applicable or not reported; missing cost is not zero. HTTP 200 is not scientific validation.')
+    if s['missing_usage']: st.caption(f"Token usage unavailable for {s['missing_usage']} request(s); total is partial.")
+    st.dataframe(trace_table(trace),hide_index=True,use_container_width=True)
+    with st.expander('Raw execution details'): st.dataframe(pd.DataFrame(trace),hide_index=True,use_container_width=True)
+
+def monitoring_panel(city):
+    st.subheader('Forecast & Decision Evaluation | تقييم الأداء')
+    st.caption('Prospective monitoring starts with V10. Only forecasts captured before their valid hour are stored; first capture per city/hour/lead bucket/training-history setting is retained.')
+    try:
+        df,metrics=forecast_monitor(city)
+        with closing(monitoring_db()) as db:
+            runs=pd.read_sql_query('SELECT * FROM runs WHERE city=? ORDER BY recorded DESC LIMIT 500',db,params=(city,))
+            feedback=pd.read_sql_query('SELECT rating,decision FROM feedback WHERE city=?',db,params=(city,))
+            audits=pd.read_sql_query('SELECT windows,violations FROM decision_audits WHERE city=?',db,params=(city,))
+        cols=st.columns(3); cols[0].metric('Archived forecast rows',len(df)); cols[1].metric('Matched proxy rows',int(df.reference.notna().sum())); cols[2].metric('Recorded AI runs (up to 500)',len(runs))
+        if metrics.empty: st.info('Collecting evidence. No mature matched forecasts yet; accuracy is not available.')
+        else: st.dataframe(metrics,hide_index=True,use_container_width=True)
+        st.caption('Reference: past Open-Meteo model estimates at least 48 hours after validity. This is proxy agreement, not measured weather accuracy. Paired models share identical rows. Hours may recur across lead buckets.')
+        st.download_button('Download forecast evidence CSV',df.to_csv(index=False),'forecast-monitor.csv',key='v10_forecasts_csv')
+        if not runs.empty:
+            st.markdown('**AI operational performance**'); c=st.columns(3); c[0].metric('Mean job observed elapsed (s)',f"{runs.wall_seconds.mean():.2f}"); c[1].metric('Reported tokens',int(runs.total_tokens.sum())); c[2].metric('Advisory approvals',int((runs.review=='approved').sum()))
+            st.dataframe(runs.drop(columns='id'),hide_index=True,use_container_width=True)
+            st.download_button('Download AI metrics CSV',runs.drop(columns='id').to_csv(index=False),'ai-monitor.csv',key='v10_ai_csv')
+        if not audits.empty:
+            total=int(audits.windows.sum()); violations=int(audits.violations.sum())
+            st.metric('Internal constraint checks',f'{total-violations}/{total} windows passed')
+            st.caption('Checks recorded for distinct dashboard decisions. Not evidence of observed activity success.')
+        if not feedback.empty: st.metric('User-rated usefulness / 5',f"{feedback.rating.mean():.2f} ({len(feedback)} ratings)")
+        st.caption('User ratings measure perceived usefulness, not objective decision accuracy. Storage is local SQLite and can reset on cloud redeployment; no prompts or API keys are recorded here.')
+    except (OSError,sqlite3.Error,ValueError) as exc: st.warning('Monitoring temporarily unavailable: '+type(exc).__name__)
+
+def decision_audit(result):
+    low,high,wind,rain,duration=result['limits']; violations=0
+    hours={h['time']:h for h in result['hours']}
+    previous=[]
+    for w in result['windows']:
+        start,end=pd.Timestamp(w['start']),pd.Timestamp(w['end'])
+        block=[hours.get(t.isoformat()) for t in pd.date_range(start,periods=int(duration),freq='h')]
+        ok=end-start==pd.Timedelta(hours=duration) and all(h is not None and h['status']=='match' and low<=h['temperature_C']<=high and 0<=h['wind_kmh']<=wind and 0<=h['rain_probability_pct']<=rain and h['precipitation_mm']==0 and (not result.get('daylight_only') or h.get('daytime_proxy')) for h in block)
+        ok=ok and all(end<=a or start>=b for a,b in previous)
+        if not ok: violations+=1
+        previous.append((start,end))
+    return {'windows':len(previous),'violations':violations}
+
+def record_decision_audit(city,result,fetched):
+    import hashlib
+    ident=hashlib.sha256(json.dumps([city,fetched,result['profile'],result['limits'],result.get('daylight_only'),result['windows']],sort_keys=True,default=str).encode()).hexdigest()
+    if st.session_state.get('v10_last_audit')==ident: return
+    audit=decision_audit(result)
+    with closing(monitoring_db()) as db,db:
+        db.execute('INSERT OR IGNORE INTO decision_audits VALUES (?,?,?,?,?)',(ident,city,datetime.now(ZoneInfo(TZ)).isoformat(),audit['windows'],audit['violations']))
+    st.session_state['v10_last_audit']=ident
+
+def decision_feedback(city,result,fetched):
+    import hashlib
+    # Anonymous per-session, per-decision rating; no personal details or free text.
+    sid=st.session_state.setdefault('monitor_session_id',os.urandom(16).hex())
+    ident=hashlib.sha256(json.dumps([sid,city,fetched,result.get('windows'),result.get('limits')],default=str,sort_keys=True).encode()).hexdigest()
+    rating=st.selectbox('Was this recommendation useful? / هل التوصية مفيدة؟',[0,1,2,3,4,5],format_func=lambda n:'Select / اختر' if not n else f'{n}/5',key='v10_rating')
+    if st.button('Submit rating',key='v10_rating_submit',disabled=not rating):
+        try:
+            with closing(monitoring_db()) as db,db:
+                db.execute('INSERT OR REPLACE INTO feedback VALUES (?,?,?,?,?)',(ident,city,datetime.now(ZoneInfo(TZ)).isoformat(),rating,1))
+            st.success('Rating saved / تم حفظ التقييم')
+        except (OSError,sqlite3.Error): st.warning('Rating storage unavailable.')
 
 
 def main():
     st.set_page_config(page_title='EgyptWeather AI Live',page_icon='🌤️',layout='wide')
     apply_dashboard_style()
     access_gate()
-    st.markdown("""<div class="wx-hero"><div class="wx-kicker">EGYPT / WEATHER INTELLIGENCE PLATFORM</div><h1>EgyptWeather AI</h1><p>V9.1 · Live atmospheric intelligence &amp; multi-criteria decision support.</p><div class="wx-tags"><span>27 Governorates</span><span>Numerical Forecasting</span><span>Agentic RAG</span><span>Multi-Agent AI</span></div></div>""", unsafe_allow_html=True)
+    st.markdown("""<div class="wx-hero"><div class="wx-kicker">EGYPT / WEATHER INTELLIGENCE PLATFORM</div><h1>EgyptWeather AI</h1><p>V10 · Weather intelligence, decision support &amp; continuous evaluation.</p><div class="wx-tags"><span>27 Governorates</span><span>Numerical Forecasting</span><span>Agentic RAG</span><span>Multi-Agent AI</span></div></div>""", unsafe_allow_html=True)
     render_clock()
     st.sidebar.markdown('<div class="wx-sidebrand"><small>WEATHER OPERATIONS</small><strong>Control center</strong></div>', unsafe_allow_html=True)
     city=st.sidebar.selectbox('Governorate reference city',list(CITIES))
@@ -939,6 +1108,9 @@ def main():
                 report,critique,evidence,trace=None,None,[],[{'agent':'AI job','status':'Error','detail':type(exc).__name__}]
             state.ai_reports[job['scope']]={'question':job['question'],'report':report,'critique':critique,'evidence':evidence,'trace':trace,'fetched':job['fetched'],'daily':job['daily'],'language':job.get('language','Auto')}
             if len(state.ai_reports)>12: state.ai_reports.pop(next(iter(state.ai_reports)))
+            try:
+                if job.get('run_id'): record_run(job,trace,critique,report)
+            except (OSError,sqlite3.Error,ValueError): LOG.warning('Monitoring run storage unavailable')
             state.ai_job=None
         if state.ai_job is not None:
             st.info(f'AI analysis: {state.ai_job.get("progress",{}).get("stage","Starting")} · {int(time.monotonic()-state.ai_job["started"])}s elapsed. Weather refresh continues.')
@@ -990,12 +1162,22 @@ def main():
             if 'ML_temperature' in part: summary.update(summary_of(part)); summary['ML_min_C']=round(float(part.ML_temperature.min()),1)
             summaries[label]=summary
         if not forecasts: return
+        monitor_key=(city,fetched,years)
+        if not stale and state.get('monitor_key')!=monitor_key:
+            try:
+                capture_now=datetime.now(ZoneInfo(TZ))
+                capture_stale=snapshot_is_stale(fetched,current,capture_now)
+                archive_forecasts(city,forecasts,fetched,capture_now,capture_stale,years)
+                record_model_reference(city,live,capture_now,capture_stale)
+                state.monitor_key=monitor_key
+            except (OSError,sqlite3.Error,ValueError): LOG.warning('Forecast monitoring storage unavailable')
         active_hour=hourly_now(forecasts.get('Today',live),now)
         docs=build_knowledge_base(hist,city,tomorrow) if hist is not None else list(DOCS)
         docs.append(('LIVE','https://open-meteo.com/en/docs',json.dumps({'city':city,'fetch_time':fetched,'current':current,'today_tomorrow':summaries},default=str)))
         payload={'city':city,'local_time':now.isoformat(),'fetched':fetched,'stale':stale,'current':current,'active_hour_forecast':None if active_hour is None else active_hour.to_dict(),'daily':summaries,'hourly':{label:part[['time','temperature_2m','relative_humidity_2m','wind_speed_10m','precipitation_probability','weather_code']+[c for c in ['ML_temperature','Experimental_blend'] if c in part]].to_dict('records') for label,part in forecasts.items()},'limitations':'Current hour forecast is not a live measurement. NWP is operational reference. Current and past API data are estimates. ML uses 48-hour lag estimates; blend 80/20 is unvalidated. Today includes elapsed hours.'}
         st.markdown('<div class="wx-section">03 / Forecast &amp; AI analysis</div>', unsafe_allow_html=True)
-        a,b,f,c,d,e=st.tabs(['Today','Tomorrow','Decision Support','Model evaluation','AI Weather Chat / RAG','Execution trace'])
+        a,b,f,c,d,e,m=st.tabs(['Today','Tomorrow','Decision Support','Model evaluation','AI Weather Chat / RAG','Execution trace','Monitoring & Evaluation'])
+        with m: monitoring_panel(city)
         with f:
             decision_panel(live,now,stale,city,fetched)
         for label,tab in [('Today',a),('Tomorrow',b)]:
@@ -1014,7 +1196,9 @@ def main():
                 st.download_button(f'Download {label} CSV',part.to_csv(index=False),f'{city}-{s["date"]}.csv',key=f'csv_{label}')
         with c:
             if metrics: st.json(metrics)
-            st.warning('Chronological holdout against ERA5, not station observations. Residual quantile is diagnostic. No NWP or blend backtest; no calibrated forecast interval.')
+            st.caption('Historical ML evaluation against ERA5 reanalysis. / تقييم تاريخي مقابل بيانات إعادة التحليل ERA5.')
+            with st.expander('Scientific methodology & limitations / المنهجية العلمية'):
+                st.write('Chronological holdout against ERA5, not station observations. Residual quantile is diagnostic, not a calibrated prediction interval. NWP and blend have no historical backtest here; see Monitoring & Evaluation for prospective proxy comparisons.')
         with d:
             st.caption('Ask in Arabic or English about the selected city. Planning supports today/tomorrow, 1–12 whole hours and the activity preferences in Decision Support. Matching requests use the same deterministic engine; AI review is advisory.')
             language=st.selectbox('Answer language / لغة الإجابة',['Auto','English','Arabic','Bilingual'],format_func=lambda x: {'Auto':'Auto — same as question','English':'English','Arabic':'العربية','Bilingual':'English + العربية'}[x],key='answer_language_preference')
@@ -1056,7 +1240,7 @@ def main():
                     if future is None:
                         st.warning('AI service is busy. Try again shortly.')
                     else:
-                        state.ai_job={'future':future,'scope':scope,'question':question,'fetched':fetched,'daily':summaries,'started':time.monotonic(),'progress':progress,'language':answer_language(question,language)}
+                        state.ai_job={'run_id':os.urandom(16).hex(),'decision':decision is not None,'future':future,'scope':scope,'question':question,'fetched':fetched,'daily':summaries,'started':time.monotonic(),'progress':progress,'language':answer_language(question,language)}
                         st.rerun()
             calculated=state.get('decision_chat',{}).get(scope)
             if calculated:
@@ -1080,7 +1264,7 @@ def main():
                     for ident,src,txt in pg.get('evidence',[]):
                         with st.expander(f'{ident} — {src}'): st.write(txt)
                 else: st.caption('Retrieving evidence and generating an answer.')
-                st.dataframe(pd.DataFrame(list(pg.get('trace',[]))),use_container_width=True)
+                render_trace(list(pg.get('trace',[])))
             saved=state.ai_reports.get(scope)
             if saved and not calculated and saved.get('language')==answer_language(saved['question'],language) and not (active is not None and active['scope']==scope):
                 st.caption(f'AI answer based on snapshot: {saved["fetched"]}')
@@ -1115,8 +1299,8 @@ def main():
             saved=state.ai_reports.get(scope)
             if state.ai_job is not None and state.ai_job['scope']==scope:
                 st.caption('Live execution trace — completed stages so far · '+state.ai_job.get('progress',{}).get('stage','Starting'))
-                st.dataframe(pd.DataFrame(list(state.ai_job.get('progress',{}).get('trace',[]))),use_container_width=True)
-            elif saved: st.dataframe(pd.DataFrame(saved['trace']),use_container_width=True)
+                render_trace(list(state.ai_job.get('progress',{}).get('trace',[])))
+            elif saved: render_trace(saved['trace'])
             else: st.info('No AI calls made for this city and date yet.')
             st.caption(f"Groq / Gemini / OpenRouter named models. Local OpenRouter cap: {DAILY_LIMIT}; Groq: {PROVIDER_LIMITS['groq']}; Gemini: {PROVIDER_LIMITS['gemini']}.")
     live_panel()
