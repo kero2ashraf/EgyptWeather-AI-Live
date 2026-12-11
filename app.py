@@ -773,11 +773,11 @@ def planning_request(question,city,now):
     if re.search(r'\b(?:at|from|between|before|after)\s+\d|\d\s*(?:°|%|km|mph|am\b|pm\b|:)|(?:temperature|wind|rain)\s*(?:under|over|below|above|less|more|max|min)|(?:حرارة|رياح|مطر)\s*(?:أقل|اقل|أكثر|اكتر|فوق|تحت)|\b\d{4}-\d{2}-\d{2}\b',q): return {'error':'constraints'}
     day='Tomorrow' if re.search(r'\btomorrow\b|بكره|بكرة|غد[ًاا]?',q) else 'Today'
     if day=='Tomorrow' and re.search(r'\btoday\b|اليوم|النهارده|النهاردة',q): return {'error':'date'}
-    words={'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,'eleven':11,'twelve':12,'واحد':1,'ساعة':1,'ساعتين':2,'ثلاث':3,'ثلاثة':3,'تلات':3,'أربع':4,'اربع':4,'خمس':5,'ست':6,'سبع':7,'ثمان':8,'تسع':9,'عشر':10}
+    words={'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,'ten':10,'eleven':11,'twelve':12,'واحد':1,'ساعة':1,'ساعتين':2,'ثلاث':3,'ثلاثة':3,'تلات':3,'تلاتة':3,'ثلاثه':3,'أربع':4,'اربع':4,'خمس':5,'ست':6,'سبع':7,'ثمان':8,'تسع':9,'عشر':10}
     m=re.search(r'(?<!\w)(\d+|'+ '|'.join(words)+r')\s*[- ]?\s*(?:hours?\b|ساعات|ساعة|ساعه)',q)
     duration=None
     if m: duration=int(m[1]) if m[1].isdigit() else words[m[1]]
-    elif 'ساعتين' in q: duration=2
+    elif re.search(r'(?<!\w)(?:ساعتين|ساعتان)(?!\w)',q): duration=2
     elif re.search(r'لمدة ساعة|for an hour',q): duration=1
     if duration is not None and not 1<=duration<=12: return {'error':'constraints'}
     rest=q[:m.start()]+q[m.end():] if m else q
@@ -793,12 +793,31 @@ def decision_for_request(live,now,city,request,prefs,stale=False):
     result=mcdm_decision(live,now,day,limits,profile,stale,settings.get('daylight_only',False),city)
     result.update(city=city,date=str(day)); return result
 
+def decision_display_status(calculated, fetched, now, stale, prefs):
+    """Never present an expired or superseded planning result as current."""
+    result=calculated['result']
+    if result.get('error'): return None
+    if stale: return 'Forecast is stale. Planning recommendation withheld.'
+    if calculated['fetched']!=fetched: return 'Weather snapshot changed. Ask again to calculate a new recommendation.'
+    request=calculated.get('request') or {}
+    profile=result['profile']; settings=prefs.get(profile,{})
+    limits=list(settings.get('limits',DECISION_PROFILES[profile]))
+    if request.get('duration') is not None: limits[-1]=request['duration']
+    if limits!=result['limits'] or bool(settings.get('daylight_only',False))!=bool(result.get('daylight_only')):
+        return 'Planning preferences changed. Ask again to recalculate.'
+    start=pd.Timestamp(now).tz_localize(None).ceil('h')
+    if any(pd.Timestamp(w['start'])<start for w in result['windows']):
+        return 'A recommended window has already started. Ask again for future hours.'
+    return None
+
 def decision_answer(result,language):
     def section(ar):
         if result.get('error'):
             return ('الطلب يتضمن موقعًا أو تاريخًا أو قيودًا غير مدعومة في المحادثة. اختر المحافظة واليوم واضبط الشروط من تبويب دعم القرار.' if ar else 'This request includes a location, date or constraint not supported by chat planning. Select the city, day and limits in Decision Support.')
         low,high,wind,rain,duration=result['limits']; ws=result['windows']
         intro=(f"**دعم القرار — {result['city']} — {result['date']}**\n\nالشروط: {duration} ساعة؛ الحرارة {low}–{high} °C؛ الرياح ≤ {wind} km/h؛ احتمال المطر ≤ {rain}%." if ar else f"**Decision Support — {result['city']} — {result['date']}**\n\nPreferences: {duration} h; temperature {low}–{high} °C; wind ≤ {wind} km/h; rain probability ≤ {rain}%.")
+        labels={'Outdoor activities':'أنشطة خارجية','Outdoor events':'فعاليات خارجية','Outdoor work':'أعمال خارجية','Farm field planning':'تخطيط الأعمال الزراعية','Travel planning':'تخطيط السفر'}
+        intro+='\n\n'+(('النشاط: '+labels.get(result['profile'],result['profile'])) if ar else ('Activity: '+result['profile']))
         if result.get('daylight_only'): intro+= (' ساعات النهار التقريبية فقط.' if ar else ' Estimated daylight only.')
         if not ws:
             status={'stale':('البيانات قديمة','Forecast is stale'),'missing':('بيانات ضرورية غير متاحة','Required data unavailable'),'incomplete':('بيانات غير مكتملة','Incomplete forecast'),'no_future_hours':('لا توجد ساعات مستقبلية كاملة','No complete future hours'),'no_match':('لا توجد فترة مطابقة','No matching window')}.get(result['status'],('لا توجد توصية','No recommendation'))
@@ -862,7 +881,7 @@ def decision_panel(live,now,stale,city,fetched):
         st.progress(best['suitability_score']/100)
         st.caption('Preference fit only, not forecast confidence or safety. All selected hours meet hard constraints.')
         st.write('Why this window? Weighted temperature comfort, rain, wind, daytime schedule and humidity. Higher score ranks first.')
-        st.dataframe(pd.DataFrame([{'criterion':k,'weight_pct':v,'component_score':best['component_scores'][k]} for k,v in result['weights'].items()]),hide_index=True,use_container_width=True)
+        st.dataframe(pd.DataFrame([{'criterion':k,'weight_pct':v,'component_score':best['component_scores'][k],'weighted_points':round(v*best['component_scores'][k]/100,2)} for k,v in result['weights'].items()]),hide_index=True,use_container_width=True)
         if not best['humidity_complete']: st.warning('Humidity is incomplete; missing humidity contributes zero to the score.')
         if len(result['windows'])>1:
             st.markdown('**Alternative non-overlapping windows**')
@@ -883,7 +902,7 @@ def main():
     st.set_page_config(page_title='EgyptWeather AI Live',page_icon='🌤️',layout='wide')
     apply_dashboard_style()
     access_gate()
-    st.markdown("""<div class="wx-hero"><div class="wx-kicker">EGYPT / WEATHER INTELLIGENCE PLATFORM</div><h1>EgyptWeather AI</h1><p>V9 · Live atmospheric intelligence &amp; multi-criteria decision support.</p><div class="wx-tags"><span>27 Governorates</span><span>Numerical Forecasting</span><span>Agentic RAG</span><span>Multi-Agent AI</span></div></div>""", unsafe_allow_html=True)
+    st.markdown("""<div class="wx-hero"><div class="wx-kicker">EGYPT / WEATHER INTELLIGENCE PLATFORM</div><h1>EgyptWeather AI</h1><p>V9.1 · Live atmospheric intelligence &amp; multi-criteria decision support.</p><div class="wx-tags"><span>27 Governorates</span><span>Numerical Forecasting</span><span>Agentic RAG</span><span>Multi-Agent AI</span></div></div>""", unsafe_allow_html=True)
     render_clock()
     st.sidebar.markdown('<div class="wx-sidebrand"><small>WEATHER OPERATIONS</small><strong>Control center</strong></div>', unsafe_allow_html=True)
     city=st.sidebar.selectbox('Governorate reference city',list(CITIES))
@@ -914,7 +933,10 @@ def main():
         scope=(city,str(today),years)
         job=state.ai_job
         if job is not None and job['future'].done():
-            report,critique,evidence,trace=job['future'].result()
+            try:
+                report,critique,evidence,trace=job['future'].result()
+            except Exception as exc:
+                report,critique,evidence,trace=None,None,[],[{'agent':'AI job','status':'Error','detail':type(exc).__name__}]
             state.ai_reports[job['scope']]={'question':job['question'],'report':report,'critique':critique,'evidence':evidence,'trace':trace,'fetched':job['fetched'],'daily':job['daily'],'language':job.get('language','Auto')}
             if len(state.ai_reports)>12: state.ai_reports.pop(next(iter(state.ai_reports)))
             state.ai_job=None
@@ -1003,7 +1025,7 @@ def main():
             if buttons[2].button('Compare today & tomorrow'): question='Compare today and tomorrow, including temperature, wind and rain.'
             quick=st.columns(5)
             for col,(title,profile_name) in zip(quick,[('Plan an event','Outdoor events'),('Plan a trip','Travel planning'),('Outdoor activities','Outdoor activities'),('Farm planning','Farm field planning'),('Outdoor work','Outdoor work')]):
-                if col.button(title,key='quick_'+profile_name): question=f'Plan {profile_name} tomorrow'
+                if col.button(title,key='quick_'+profile_name,help='Plan tomorrow using the saved activity preferences'): question=f'Plan {profile_name} tomorrow'
             typed=st.chat_input('Ask about today or tomorrow…',key='weather_question',max_chars=1000)
             if typed: question=typed
             if question and state.ai_job is not None:
@@ -1016,7 +1038,7 @@ def main():
                     payload['decision_result']=decision
                     # Always display the authoritative calculated result, even with no API quota.
                     state.ai_reports.pop(scope,None)
-                    state.setdefault('decision_chat',{})[scope]={'question':question,'result':decision,'fetched':fetched,'language':answer_language(question,language)}
+                    state.setdefault('decision_chat',{})[scope]={'question':question,'result':decision,'request':request,'fetched':fetched,'language':answer_language(question,language)}
                 else: state.get('decision_chat',{}).pop(scope,None)
                 if decision is not None and (decision.get('error') or not use_ai or not has_ai() or stale):
                     st.info('Deterministic planning output available below; AI review not requested or unavailable.')
@@ -1040,9 +1062,11 @@ def main():
             if calculated:
                 if len(state['decision_chat'])>12: state['decision_chat'].pop(next(iter(state['decision_chat'])))
                 st.caption('Deterministic planning result · snapshot '+calculated['fetched'])
-                if calculated['fetched']!=fetched: st.warning('Planning snapshot has changed; ask again to recalculate.')
+                invalid=decision_display_status(calculated,fetched,now,stale,state.get('decision_preferences',{}))
                 with st.chat_message('user'): st.write(calculated['question'])
-                with st.chat_message('assistant'): render_answer(decision_answer(calculated['result'],answer_language(calculated['question'],language)),answer_language(calculated['question'],language))
+                with st.chat_message('assistant'):
+                    if invalid: st.warning(invalid)
+                    else: render_answer(decision_answer(calculated['result'],answer_language(calculated['question'],language)),answer_language(calculated['question'],language))
             active=state.ai_job
             if active is not None and active['scope']==scope:
                 pg=active.get('progress',{})
@@ -1080,7 +1104,7 @@ def main():
                 for ident,src,txt in saved['evidence']:
                     with st.expander(f'{ident} — {src}'): st.write(txt)
                 if saved['critique']: st.code(saved['critique'])
-            elif calculated and saved and saved['question']==calculated['question'] and saved['fetched']==calculated['fetched']:
+            elif calculated and not invalid and saved and saved['question']==calculated['question'] and saved['fetched']==calculated['fetched']:
                 verdict=parse_json(saved['critique'])
                 st.caption('AI advisory review: '+('approved' if isinstance(verdict,dict) and verdict.get('approved') is True else 'not approved or unavailable')+' · deterministic result remains authoritative.')
                 for ident,src,txt in saved['evidence']:
